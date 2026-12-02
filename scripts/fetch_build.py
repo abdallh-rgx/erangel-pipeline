@@ -252,7 +252,8 @@ def fetch_chunk(guid16, rolling_hash, expect_sha, retries=3):
                         raise SystemExit(
                             f"chunk sha mismatch: got {got[:16]} want {expect_sha[:16]} "
                             f"(uncompressed {len(payload)} B)")
-                return data
+                # chunk parts reference offsets in the DECOMPRESSED payload
+                return payload if payload is not None else data
             except SystemExit:
                 raise
             except Exception as e:
