@@ -19,8 +19,9 @@ jobs:
 
       - name: Install Node + Playwright chromium
         run: |
-          npm install -g playwright@1.49.1
-          playwright install chromium --with-deps
+          npm init -y >/dev/null
+          npm install playwright@1.49.1
+          npx playwright install chromium --with-deps
 
       - name: Capture download URL + APK
         run: |
