@@ -1,7 +1,11 @@
-name: Verify 21.30 pipeline (backend + APK + pak + repack)
+name: Verify 21.30 pipeline (backend + manifest/CDN + Midnight + pak)
 
 on:
   workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Direct URL to a Fortnite 21.30.0 Android APK (optional — enables static verify + repack)"
+        required: false
   push:
     branches: [ main ]
 
@@ -13,12 +17,13 @@ jobs:
     env:
       ANDROID_HOME: ${{ github.workspace }}/android-sdk
       FORTNITE_APK: Fortnite-21.30.0.apk
+      MANIFEST: voltronite/public/clouddir/manifest.manifest
 
     steps:
       - name: Checkout pipeline
         uses: actions/checkout@v4
 
-      - name: Checkout Voltronite fork (backend) + Midnight fork (hook)
+      - name: Checkout Voltronite fork (backend+manifest) + Midnight fork (hook)
         run: |
           git clone --depth 1 https://github.com/abdallh-rgx/Voltronite.git voltronite
           git clone --depth 1 --branch Android https://github.com/abdallh-rgx/Midnight.git midnight
@@ -55,17 +60,45 @@ jobs:
           sleep 5
           bash "$GITHUB_WORKSPACE/scripts/backend_smoke.sh" 3551 | tee "$GITHUB_WORKSPACE/backend-smoke.log"
 
-      - name: Fetch Fortnite 21.30.0 APK (Uptodown)
+      - name: Parse 21.30 manifest + live-verify Epic CDN chunk path (sha-checked)
         run: |
-          python3 scripts/fetch_apk.py "$FORTNITE_APK" 2>&1 | tee "$GITHUB_WORKSPACE/fetch.log"
-          ls -la "$FORTNITE_APK"
+          python3 scripts/fetch_build.py "$MANIFEST" --info --dump-json file-list.json \
+            2>&1 | tee "$GITHUB_WORKSPACE/manifest-verify.log"
 
-      - name: Static verification (build string + offsets in libUE4.so)
+      - name: Assemble the smallest game pak end-to-end (CDN -> sha-verified file)
+        run: |
+          python3 scripts/fetch_build.py "$MANIFEST" --file ".pak" --out assembled \
+            2>&1 | tee "$GITHUB_WORKSPACE/assemble.log"
+          find assembled -type f -exec ls -la {} \;
+          echo "assembled $(find assembled -type f | wc -l) file(s); total $(du -sh assembled | cut -f1)"
+
+      - name: Try APK fetch (APK_URL input, else Uptodown — best effort)
+        id: apk
+        continue-on-error: true
+        run: |
+          set +e
+          if [ -n "${{ github.event.inputs.apk_url }}" ]; then
+            echo "fetching from APK_URL"
+            curl -sL -o "$FORTNITE_APK" "${{ github.event.inputs.apk_url }}"
+          else
+            python3 scripts/fetch_apk.py "$FORTNITE_APK" 2>&1 | tee "$GITHUB_WORKSPACE/fetch.log"
+          fi
+          if [ -f "$FORTNITE_APK" ] && [ $(stat -c%s "$FORTNITE_APK") -gt 100000000 ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            ls -la "$FORTNITE_APK"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "NOTE: no APK this run — static verify + repack skipped (not a failure of the pipeline)"
+          fi
+
+      - name: Static verification of libUE4.so (build string + offsets)
+        if: steps.apk.outputs.found == 'true'
         run: |
           pip install -q pyelftools
           python3 scripts/verify_libue4.py "$FORTNITE_APK" 2>&1 | tee "$GITHUB_WORKSPACE/verify.log"
 
       - name: Detect pak version + path hash seed from the game's own paks
+        if: steps.apk.outputs.found == 'true'
         id: pakdet
         run: |
           python3 scripts/detect_pak_params.py "$FORTNITE_APK" 2>&1 | tee "$GITHUB_WORKSPACE/pakdet.log"
@@ -73,10 +106,14 @@ jobs:
       - name: Build Midnight .so for 21.30 (BACKEND_URL -> local backend)
         run: |
           cd midnight
-          PACKAGE=$("$BUILD_TOOLS/aapt2" dump badging "$GITHUB_WORKSPACE/$FORTNITE_APK" \
-            | grep "package: name" | sed "s/.*name='\([^']*\)'.*/\1/")
-          echo "detected package: $PACKAGE"
           sed -i 's|#define BACKEND_URL .*|#define BACKEND_URL "http://127.0.0.1:3551"|' includes/opts.h
+          if [ "${{ steps.apk.outputs.found }}" = "true" ]; then
+            PACKAGE=$("$BUILD_TOOLS/aapt2" dump badging "$GITHUB_WORKSPACE/$FORTNITE_APK" \
+              | grep "package: name" | sed "s/.*name='\([^']*\)'.*/\1/")
+          else
+            PACKAGE="com.epicgames.fortnite"
+          fi
+          echo "package: $PACKAGE"
           sed -i "s|#define PACKAGE_NAME .*|#define PACKAGE_NAME \"$PACKAGE\"|" includes/opts.h
           git diff --stat
           mkdir -p "$HOME/ndk" && cd "$HOME/ndk"
@@ -89,17 +126,22 @@ jobs:
           find build/libs -name "*.so" -exec ls -la {} \; -exec file {} \;
           cp build/libs/arm64-v8a/libmidnight.so "$GITHUB_WORKSPACE/libmidnight.so"
 
-      - name: Build the test pak with repak (game-matched parameters)
+      - name: Install repak + build test pak (game params if APK present, else UE5.0 v11)
         run: |
           wget -q https://github.com/trumank/repak/releases/download/v0.2.3/repak_cli-x86_64-unknown-linux-gnu.tar.xz
           tar xf repak_cli-x86_64-unknown-linux-gnu.tar.xz
-          chmod +x repak
-          sudo mv repak /usr/local/bin/repak
-          bash scripts/make_test_pak.sh "${{ steps.pakdet.outputs.pak_version }}" \
-            "${{ steps.pakdet.outputs.path_hash_seed }}" "$GITHUB_WORKSPACE/erangel_test.pak" \
+          chmod +x repak && sudo mv repak /usr/local/bin/repak
+          if [ "${{ steps.apk.outputs.found }}" = "true" ]; then
+            V="${{ steps.pakdet.outputs.pak_version }}"; S="${{ steps.pakdet.outputs.path_hash_seed }}"
+          else
+            V="11"; S=""
+          fi
+          echo "pak params: version=$V seed=$S"
+          bash scripts/make_test_pak.sh "$V" "$S" "$GITHUB_WORKSPACE/erangel_test.pak" \
             2>&1 | tee "$GITHUB_WORKSPACE/pak-build.log"
 
       - name: Repack APK with the test pak + sign
+        if: steps.apk.outputs.found == 'true'
         run: |
           bash scripts/repack_apk.sh "$FORTNITE_APK" "$GITHUB_WORKSPACE/erangel_test.pak" \
             Fortnite-21.30-erangel-test.apk 2>&1 | tee "$GITHUB_WORKSPACE/repack.log"
@@ -109,10 +151,11 @@ jobs:
         run: |
           {
             echo "## 21.30 pipeline run — $(date -u +%H:%M UTC)"
-            for f in backend-smoke.log fetch.log verify.log pakdet.log pak-build.log repack.log voltronite.log; do
+            echo "APK present this run: ${{ steps.apk.outputs.found || 'unknown' }}"
+            for f in backend-smoke.log manifest-verify.log assemble.log fetch.log verify.log pakdet.log pak-build.log repack.log voltronite.log; do
               if [ -f "$f" ]; then
                 echo "### $f"
-                grep -aE '\[(SMOKE|FETCH|VERIFY|PAKDET|PAK|REPACK)\]' "$f" | head -25 || true
+                grep -aE '\[(SMOKE|FETCH|VERIFY|PAKDET|PAK|REPACK|BUILD)\]' "$f" | head -25 || true
               fi
             done
           } >> "$GITHUB_STEP_SUMMARY"
@@ -126,7 +169,11 @@ jobs:
             Fortnite-21.30-erangel-test.apk
             erangel_test.pak
             libmidnight.so
+            file-list.json
+            assembled/
             backend-smoke.log
+            manifest-verify.log
+            assemble.log
             fetch.log
             verify.log
             pakdet.log
