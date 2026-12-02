@@ -1,0 +1,136 @@
+name: Verify 21.30 pipeline (backend + APK + pak + repack)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      FORTNITE_APK: Fortnite-21.30.0.apk
+
+    steps:
+      - name: Checkout pipeline
+        uses: actions/checkout@v4
+
+      - name: Checkout Voltronite fork (backend) + Midnight fork (hook)
+        run: |
+          git clone --depth 1 https://github.com/abdallh-rgx/Voltronite.git voltronite
+          git clone --depth 1 --branch Android https://github.com/abdallh-rgx/Midnight.git midnight
+          git -C voltronite log -1 --oneline
+          git -C midnight log -1 --oneline
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Install Android SDK (build-tools for aapt2/zipalign/apksigner)
+        run: |
+          mkdir -p "$ANDROID_HOME"
+          cd "$ANDROID_HOME"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q commandlinetools-linux-*.zip
+          mkdir -p cmdline-tools/latest
+          mv cmdline-tools/* cmdline-tools/latest/ || true
+          yes | cmdline-tools/latest/bin/sdkmanager --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          cmdline-tools/latest/bin/sdkmanager --sdk_root="$ANDROID_HOME" \
+            "platform-tools" "build-tools;34.0.0" > /dev/null
+          echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/34.0.0" >> "$GITHUB_ENV"
+
+      - name: Start Voltronite backend (21.30 manifest) + smoke test
+        run: |
+          cd voltronite
+          curl -fsSL https://bun.sh/install | bash
+          export BUN_INSTALL="$HOME/.bun"
+          export PATH="$BUN_INSTALL/bin:$PATH"
+          bun install
+          printf 'PORT=3551\nMATCHMAKER_PORT=3552\nGAMESERVER_IP=127.0.0.1\nMATCHMAKER_IP=127.0.0.1\n' > .env
+          nohup bun run src/app.ts > "$GITHUB_WORKSPACE/voltronite.log" 2>&1 &
+          sleep 5
+          bash "$GITHUB_WORKSPACE/scripts/backend_smoke.sh" 3551 | tee "$GITHUB_WORKSPACE/backend-smoke.log"
+
+      - name: Fetch Fortnite 21.30.0 APK (Uptodown)
+        run: |
+          python3 scripts/fetch_apk.py "$FORTNITE_APK" 2>&1 | tee "$GITHUB_WORKSPACE/fetch.log"
+          ls -la "$FORTNITE_APK"
+
+      - name: Static verification (build string + offsets in libUE4.so)
+        run: |
+          pip install -q pyelftools
+          python3 scripts/verify_libue4.py "$FORTNITE_APK" 2>&1 | tee "$GITHUB_WORKSPACE/verify.log"
+
+      - name: Detect pak version + path hash seed from the game's own paks
+        id: pakdet
+        run: |
+          python3 scripts/detect_pak_params.py "$FORTNITE_APK" 2>&1 | tee "$GITHUB_WORKSPACE/pakdet.log"
+
+      - name: Build Midnight .so for 21.30 (BACKEND_URL -> local backend)
+        run: |
+          cd midnight
+          PACKAGE=$("$BUILD_TOOLS/aapt2" dump badging "$GITHUB_WORKSPACE/$FORTNITE_APK" \
+            | grep "package: name" | sed "s/.*name='\([^']*\)'.*/\1/")
+          echo "detected package: $PACKAGE"
+          sed -i 's|#define BACKEND_URL .*|#define BACKEND_URL "http://127.0.0.1:3551"|' includes/opts.h
+          sed -i "s|#define PACKAGE_NAME .*|#define PACKAGE_NAME \"$PACKAGE\"|" includes/opts.h
+          git diff --stat
+          mkdir -p "$HOME/ndk" && cd "$HOME/ndk"
+          wget -q https://dl.google.com/android/repository/android-ndk-r25c-linux.zip
+          unzip -q android-ndk-r25c-linux.zip
+          cd "$GITHUB_WORKSPACE/midnight"
+          "$HOME/ndk/android-ndk-r25c/ndk-build" \
+            NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk \
+            NDK_APPLICATION_MK=Application.mk NDK_OUT=build NDK_LIBS_OUT=build/libs
+          find build/libs -name "*.so" -exec ls -la {} \; -exec file {} \;
+          cp build/libs/arm64-v8a/libmidnight.so "$GITHUB_WORKSPACE/libmidnight.so"
+
+      - name: Build the test pak with repak (game-matched parameters)
+        run: |
+          wget -q https://github.com/trumank/repak/releases/download/v0.2.3/repak_cli-x86_64-unknown-linux-gnu.tar.xz
+          tar xf repak_cli-x86_64-unknown-linux-gnu.tar.xz
+          chmod +x repak
+          sudo mv repak /usr/local/bin/repak
+          bash scripts/make_test_pak.sh "${{ steps.pakdet.outputs.pak_version }}" \
+            "${{ steps.pakdet.outputs.path_hash_seed }}" "$GITHUB_WORKSPACE/erangel_test.pak" \
+            2>&1 | tee "$GITHUB_WORKSPACE/pak-build.log"
+
+      - name: Repack APK with the test pak + sign
+        run: |
+          bash scripts/repack_apk.sh "$FORTNITE_APK" "$GITHUB_WORKSPACE/erangel_test.pak" \
+            Fortnite-21.30-erangel-test.apk 2>&1 | tee "$GITHUB_WORKSPACE/repack.log"
+
+      - name: Pipeline summary
+        if: always()
+        run: |
+          {
+            echo "## 21.30 pipeline run — $(date -u +%H:%M UTC)"
+            for f in backend-smoke.log fetch.log verify.log pakdet.log pak-build.log repack.log voltronite.log; do
+              if [ -f "$f" ]; then
+                echo "### $f"
+                grep -aE '\[(SMOKE|FETCH|VERIFY|PAKDET|PAK|REPACK)\]' "$f" | head -25 || true
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: erangel-pipeline-artifacts
+          path: |
+            Fortnite-21.30-erangel-test.apk
+            erangel_test.pak
+            libmidnight.so
+            backend-smoke.log
+            fetch.log
+            verify.log
+            pakdet.log
+            pak-build.log
+            repack.log
+            voltronite.log
+          if-no-files-found: warn

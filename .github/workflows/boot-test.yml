@@ -1,0 +1,115 @@
+name: Boot test (experimental — arm64 emulator)
+
+# EXPERIMENTAL: Fortnite is arm64-only, so the boot test needs the arm64
+# hosted runner + an arm64 system image. Software rendering (SwiftShader) may
+# still block the game from reaching the lobby — every run produces logcat
+# evidence either way. Does not block the verify pipeline.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    continue-on-error: true
+
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      FORTNITE_APK: Fortnite-21.30.0.apk
+
+    steps:
+      - name: Checkout pipeline
+        uses: actions/checkout@v4
+
+      - name: Fetch verified artifacts from latest verify run
+        run: |
+          TOKEN="${{ secrets.GITHUB_TOKEN }}"
+          RUN_ID=$(curl -s -H "Authorization: token $TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/verify.yml/runs?status=success&per_page=1" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["workflow_runs"][0]["id"])')
+          echo "using verify run $RUN_ID"
+          curl -sL -H "Authorization: token $TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/$RUN_ID/artifacts" \
+            | python3 -c '
+            import json,sys
+            for a in json.load(sys.stdin)["artifacts"]:
+                print(a["name"], a["archive_download_url"])' > artifacts.txt
+          cat artifacts.txt
+          URL=$(grep "erangel-pipeline-artifacts" artifacts.txt | cut -d" " -f2)
+          curl -sL -H "Authorization: token $TOKEN" -o artifacts.zip "$URL"
+          unzip -q artifacts.zip
+          ls -la
+
+      - name: Install Android SDK + arm64 emulator
+        run: |
+          mkdir -p "$ANDROID_HOME"
+          cd "$ANDROID_HOME"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q commandlinetools-linux-*.zip
+          mkdir -p cmdline-tools/latest && mv cmdline-tools/* cmdline-tools/latest/ || true
+          yes | cmdline-tools/latest/bin/sdkmanager --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          cmdline-tools/latest/bin/sdkmanager --sdk_root="$ANDROID_HOME" \
+            "platform-tools" "emulator" "build-tools;34.0.0" \
+            "system-images;android-33;google_apis;arm64-v8a" > /dev/null
+          echo no | cmdline-tools/latest/bin/avdmanager --sdk_root="$ANDROID_HOME" create avd \
+            -n fortnite-test -k "system-images;android-33;google_apis;arm64-v8a" --device pixel_6
+
+      - name: Boot emulator (software rendering)
+        run: |
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          nohup emulator -avd fortnite-test -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -memory 4096 -cores 4 \
+            > emulator.log 2>&1 &
+          adb wait-for-device
+          for i in $(seq 1 60); do
+            BOOT=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            [ "$BOOT" = "1" ] && echo "boot completed after ~$i x 10s" && break
+            sleep 10
+          done
+          adb shell getprop ro.build.version.release || true
+          adb shell getprop ro.product.cpu.abi || true
+
+      - name: Start Voltronite backend + adb reverse
+        run: |
+          git clone --depth 1 https://github.com/abdallh-rgx/Voltronite.git voltronite
+          cd voltronite
+          curl -fsSL https://bun.sh/install | bash
+          export BUN_INSTALL="$HOME/.bun"; export PATH="$BUN_INSTALL/bin:$PATH"
+          bun install
+          printf 'PORT=3551\nMATCHMAKER_PORT=3552\nGAMESERVER_IP=127.0.0.1\nMATCHMAKER_IP=127.0.0.1\n' > .env
+          nohup bun run src/app.ts > ../voltronite.log 2>&1 &
+          sleep 5
+          curl -s "http://127.0.0.1:3551/launcher/api/public/assets/Android/4fe75bbc5a674f4f9b356b5c90567da5/FortniteClient" | head -c 300
+          adb reverse tcp:3551 tcp:3551
+
+      - name: Install patched APK
+        run: |
+          adb install -r -g Fortnite-21.30-erangel-test.apk 2>&1 | tee install.log
+
+      - name: Launch game + capture logcat
+        run: |
+          PKG=$("$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging Fortnite-21.30-erangel-test.apk 2>/dev/null | grep "package: name" | sed "s/.*name='\([^']*\)'.*/\1/" || echo "com.epicgames.fortnite")
+          echo "launching package: $PKG"
+          adb logcat -c
+          adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 || true
+          sleep 240
+          adb logcat -d > logcat.log
+          adb exec-out screencap -p > screen.png || true
+          echo "── midnight markers ──"
+          grep -aiE "midnight|ProcessRequest hook|URL redirect|Mounting pak|LogPakFile|erangel_test" logcat.log | head -40 || echo "(none found)"
+          echo "── crash markers ──"
+          grep -aiE "FORTNIK|CRASH|SIGSEGV|Fatal signal|Force finishing activity" logcat.log | head -20 || echo "(none)"
+
+      - name: Upload boot-test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-test-evidence
+          path: |
+            logcat.log
+            screen.png
+            install.log
+            emulator.log
+            voltronite.log
+          if-no-files-found: warn
