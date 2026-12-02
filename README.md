@@ -24,10 +24,11 @@ The `boot-test` workflow (manual, experimental) tries the real boot on the arm64
 
 | Milestone | Status |
 |---|---|
-| Backend serves real 21.30 manifest (byte-exact) | done |
-| Midnight targets 21.30 (offsets + build string) and compiles | done (repo CI green) |
-| APK fetched + statically verified in CI | in CI |
-| Test pak built with game-matched params | in CI |
-| Patched+signed APK artifact | in CI |
-| Game recognizes new pak (logcat `Mounting pak`) | pending — boot-test / device |
-| Enter Erangel | pending (needs real map content + MountPak/sig path) |
+| Backend serves real 21.30 manifest (byte-exact) | ✅ done — CI smoke PASS |
+| Midnight targets 21.30 (offsets + build string) and compiles | ✅ done — repo CI green |
+| Manifest parser (UE5.0 binary format) + live CDN chunk verification | ✅ done — sha1 match |
+| End-to-end assembly of a real game pak from Epic CDN | ✅ done — sha-verified (10,917 files / 13.73 GB available) |
+| Test pak built (repak v11) | ✅ done |
+| APK fetch + static verify + repack | ⏳ needs an APK source: run the workflow with `apk_url` input |
+| Game recognizes new pak (logcat `Mounting pak`) | pending — patched APK on device / boot-test workflow |
+| Enter Erangel | pending (real map content + MountPak/sig path) |
