@@ -1,0 +1,116 @@
+name: Fetch 21.30 APK (browser via Turnstile)
+
+# GitHub Actions runners (Azure IPs) usually pass Uptodown's Turnstile,
+# unlike datacenter/sandbox IPs. This workflow opens the real download page,
+# clicks Download, captures the direct dw.uptodown.com URL from the network
+# log, downloads the APK, and uploads it as an artifact.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Node + Playwright chromium
+        run: |
+          npm install -g playwright@1.49.1
+          playwright install chromium --with-deps
+
+      - name: Capture download URL + APK
+        run: |
+          cat > fetch.mjs <<'EOF'
+          import { chromium } from 'playwright';
+          import fs from 'fs';
+
+          const PAGE = 'https://fortnite.en.uptodown.com/android/download/77184876';
+          const browser = await chromium.launch({
+            headless: true,
+            args: ['--disable-blink-features=AutomationControlled', '--no-sandbox'],
+          });
+          const ctx = await browser.newContext({
+            viewport: { width: 1366, height: 900 },
+            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            locale: 'en-US',
+          });
+          const page = await ctx.newPage();
+
+          let captured = null;
+          page.on('request', (req) => {
+            const u = req.url();
+            if (u.includes('dw.uptodown') && u.includes('.apk')) {
+              captured = u;
+              console.log('[CAPTURED-REQ]', u);
+            }
+          });
+          page.on('response', async (res) => {
+            const u = res.url();
+            if (u.includes('download-url')) {
+              try {
+                const j = await res.json();
+                console.log('[API-RESPONSE]', JSON.stringify(j).slice(0, 800));
+                const durl = j?.data?.downloadURL || j?.data?.data?.downloadURL;
+                if (durl) {
+                  captured = 'https://dw.uptodown.com/dwn/' + durl;
+                  console.log('[CAPTURED-URL]', captured);
+                }
+              } catch {}
+            }
+          });
+
+          await page.goto(PAGE, { waitUntil: 'networkidle', timeout: 60000 });
+          await page.waitForTimeout(5000);
+          console.log('[PAGE]', await page.title());
+
+          for (let attempt = 1; attempt <= 6 && !captured; attempt++) {
+            console.log(`[ATTEMPT] ${attempt}`);
+            try {
+              await page.click('#detail-download-button', { timeout: 10000 });
+            } catch (e) {
+              console.log('[CLICK-FAIL]', e.message.slice(0, 120));
+            }
+            for (let w = 0; w < 12 && !captured; w++) {
+              await page.waitForTimeout(5000);
+              console.log('[WAIT] 5s, captured =', !!captured);
+            }
+            if (!captured) await page.reload({ waitUntil: 'networkidle' });
+            await page.waitForTimeout(4000);
+          }
+
+          fs.writeFileSync('download-url.txt', captured || 'NOT-CAPTURED');
+          console.log('[FINAL-URL]', captured || 'NOT-CAPTURED');
+          await browser.close();
+          if (!captured) process.exit(2);
+          EOF
+          node fetch.mjs 2>&1 | tee fetch.log
+
+      - name: Download APK with captured URL
+        if: always()
+        run: |
+          URL=$(grep -oE 'https://dw\.uptodown[^ ]*' download-url.txt | head -1 || true)
+          if [ -n "$URL" ] && [ "$URL" != "NOT-CAPTURED" ]; then
+            echo "downloading: $URL"
+            curl -sL -o Fortnite-21.30.0.apk "$URL" --max-time 900
+            ls -la Fortnite-21.30.0.apk
+            file Fortnite-21.30.0.apk || true
+            sha256sum Fortnite-21.30.0.apk || true
+          else
+            echo "NO URL CAPTURED — see fetch.log for Turnstile diagnostics"
+            grep -aE '\[CAPTURED|\[PAGE\]|\[ATTEMPT|\[WAIT|turnstile|600010' fetch.log | head -30 || true
+          fi
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-fetch-evidence
+          path: |
+            download-url.txt
+            fetch.log
+            Fortnite-21.30.0.apk
+          if-no-files-found: warn
