@@ -1,0 +1,77 @@
+name: Fetch 100% of 21.30 manifest content -> OpenCode
+
+# Downloads the FULL Fortnite 21.30.0 Android build content from Epic's CDN
+# (10,917 files / 13.73 GB, sha1-verified per file), stores files >64MB as
+# 64MB parts (git 100MB limit), and pushes everything into
+# abdallh-rgx/OpenCode under Fortnite21.30/ in ~1.5GB batch commits.
+# Also fetches + verifies + extracts the 21.30 APK (client-side "uncook" input).
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Fortnite 21.30 Android APK direct URL"
+        required: false
+        default: "https://abdallhrgx-solotic-cdn.static.hf.space/f/fortnite-21-30-0-21088273-android.apk"
+
+jobs:
+  content:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout pipeline
+        uses: actions/checkout@v4
+
+      - name: Free disk space (target >= 45 GB)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /usr/share/swift /opt/hostedtoolcache/CodeQL /imageparser 2>/dev/null || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Clone Voltronite (21.30 manifest) + OpenCode (target repo)
+        run: |
+          git clone --depth 1 https://github.com/abdallh-rgx/Voltronite.git voltronite
+          cp voltronite/public/clouddir/uSY0dcxa1F3PGeD9PkOWJ7h1GeJCLg.manifest manifest-2130.bin 2>/dev/null || \
+            cp voltronite/public/clouddir/manifest.manifest manifest-2130.bin
+          ls -la manifest-2130.bin
+          git clone https://x-access-token:${{ secrets.GH_PAT }}@github.com/abdallh-rgx/OpenCode.git opencode-repo
+
+      - name: Fetch APK (client uncook input) + static verify + extract
+        run: |
+          curl -sL -o Fortnite-21.30.0.apk "${{ github.event.inputs.apk_url }}" --max-time 600
+          ls -la Fortnite-21.30.0.apk
+          sha256sum Fortnite-21.30.0.apk | tee apk.sha256
+          python3 scripts/verify_libue4.py Fortnite-21.30.0.apk 2>&1 | tee libue4-verify.log || true
+          mkdir apk-extracted
+          cd apk-extracted && unzip -q -o ../Fortnite-21.30.0.apk && cd ..
+          du -sh apk-extracted
+          find apk-extracted -type f | wc -l
+          find apk-extracted -maxdepth 2 -type d | sort | head -40
+
+      - name: Download 100% of manifest content (all chunks, sha-verified)
+        run: |
+          python3 scripts/fetch_content.py manifest-2130.bin \
+            --chunks-dir chunks --out assembled \
+            --split-mb 64 --inventory inventory.json 2>&1 | tee fetch-content.log
+          du -sh assembled
+          find assembled -type f | wc -l
+
+      - name: Push content into OpenCode (batches)
+        run: |
+          python3 scripts/push_to_opencode.py assembled inventory.json opencode-repo \
+            2>&1 | tee push-opencode.log
+
+      - name: Upload evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: content-fetch-evidence
+          path: |
+            inventory.json
+            fetch-content.log
+            push-opencode.log
+            apk.sha256
+            libue4-verify.log
+          if-no-files-found: warn
